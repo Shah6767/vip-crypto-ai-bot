@@ -1,166 +1,224 @@
 import streamlit as st
 import pandas as pd
-import requests
+import ccxt
+import time
+from datetime import datetime, timezone
 
-st.set_page_config(page_title="VIP Crypto AI Dashboard", page_icon="📈", layout="wide")
-st.title("📈 VIP Crypto Market & Paper Trading Dashboard")
-st.caption("Live public market data • Technical indicators • Simulated paper portfolio only")
+st.set_page_config(page_title="VIP Crypto Trading Terminal", page_icon="⚡", layout="wide")
+st.title("⚡ VIP Crypto Trading Terminal")
+st.caption("Multi-exchange • Market scanner • Paper portfolio • Manual execution controls")
 
-BINANCE_URLS = [
-    "https://api.binance.com/api/v3/klines",
-    "https://api1.binance.com/api/v3/klines",
-    "https://api2.binance.com/api/v3/klines",
-    "https://api3.binance.com/api/v3/klines",
-]
-KRAKEN_PAIRS = {
-    "BTCUSDT": "XBTUSD", "ETHUSDT": "ETHUSD", "BNBUSDT": "BNBUSD",
-    "SOLUSDT": "SOLUSD", "XRPUSDT": "XRPUSD", "ADAUSDT": "ADAUSD",
-    "DOGEUSDT": "DOGEUSD",
-}
-INTERVALS = {"5m": ("5m", 5), "15m": ("15m", 15), "1h": ("1h", 60), "4h": ("4h", 240), "1d": ("1d", 1440)}
+EXCHANGES = ["binance", "bybit", "okx", "kucoin", "gateio", "bitget", "kraken"]
+DEFAULT_MARKETS = ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT", "DOGE/USDT"]
 
-def normalize_binance(rows):
-    cols = ["time", "open", "high", "low", "close", "volume", "close_time",
-            "quote_volume", "trades", "tb_base", "tb_quote", "ignore"]
-    df = pd.DataFrame(rows, columns=cols)
-    df["time"] = pd.to_datetime(df["time"], unit="ms", utc=True).dt.tz_convert(None)
-    for c in ["open", "high", "low", "close", "volume"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df[["time", "open", "high", "low", "close", "volume"]].dropna()
+def make_exchange(exchange_id, key="", secret="", password=""):
+    cls = getattr(ccxt, exchange_id)
+    config = {"enableRateLimit": True, "timeout": 15000}
+    if key and secret:
+        config.update({"apiKey": key, "secret": secret})
+    if password:
+        config["password"] = password
+    return cls(config)
 
-def load_kraken(symbol, interval, limit):
-    pair = KRAKEN_PAIRS[symbol]
-    minutes = INTERVALS[interval][1]
-    url = "https://api.kraken.com/0/public/OHLC"
-    response = requests.get(url, params={"pair": pair, "interval": minutes}, timeout=12,
-                            headers={"User-Agent": "VIP-Crypto-Dashboard/1.0"})
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("error"):
-        raise RuntimeError("; ".join(payload["error"]))
-    result = payload.get("result", {})
-    keys = [k for k in result if k != "last"]
-    if not keys:
-        raise RuntimeError("Kraken returned no candle data")
-    rows = result[keys[0]][-limit:]
-    df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "vwap", "volume", "count"])
-    df["time"] = pd.to_datetime(pd.to_numeric(df["time"]), unit="s", utc=True).dt.tz_convert(None)
-    for c in ["open", "high", "low", "close", "volume"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df[["time", "open", "high", "low", "close", "volume"]].dropna()
+def fetch_ticker(exchange, symbol):
+    return exchange.fetch_ticker(symbol)
 
-@st.cache_data(ttl=45, show_spinner=False)
-def load_klines(symbol, interval, limit):
-    errors = []
-    for url in BINANCE_URLS:
-        try:
-            r = requests.get(url, params={"symbol": symbol, "interval": interval, "limit": limit},
-                             timeout=10, headers={"User-Agent": "VIP-Crypto-Dashboard/1.0"})
-            r.raise_for_status()
-            df = normalize_binance(r.json())
-            if len(df) >= 60:
-                return df.tail(limit), "Binance"
-            errors.append("Binance: insufficient candles")
-        except Exception as exc:
-            errors.append(f"{url.split('/')[2]}: {str(exc)[:180]}")
-    try:
-        df = load_kraken(symbol, interval, limit)
-        if len(df) >= 60:
-            return df.tail(limit), "Kraken (automatic backup)"
-        errors.append("Kraken: insufficient candles")
-    except Exception as exc:
-        errors.append(f"Kraken: {str(exc)[:180]}")
-    raise RuntimeError("All public market-data sources failed. " + " | ".join(errors))
-
-def indicators(df):
-    df = df.copy()
+def get_signal(exchange, symbol, timeframe="1h"):
+    candles = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=100)
+    df = pd.DataFrame(candles, columns=["time","open","high","low","close","volume"])
     close = df["close"]
+    ema20 = close.ewm(span=20, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
     rs = gain / loss.replace(0, 1e-12)
-    df["RSI"] = 100 - (100 / (1 + rs))
-    df["EMA20"] = close.ewm(span=20, adjust=False).mean()
-    df["EMA50"] = close.ewm(span=50, adjust=False).mean()
-    fast = close.ewm(span=12, adjust=False).mean()
-    slow = close.ewm(span=26, adjust=False).mean()
-    df["MACD"] = fast - slow
-    df["Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
-    df["BB_mid"] = close.rolling(20).mean()
-    std = close.rolling(20).std()
-    df["BB_upper"] = df["BB_mid"] + 2 * std
-    df["BB_lower"] = df["BB_mid"] - 2 * std
-    return df
+    rsi = 100 - 100 / (1 + rs)
+    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_sig = macd.ewm(span=9, adjust=False).mean()
+    if ema20.iloc[-1] > ema50.iloc[-1] and macd.iloc[-1] > macd_sig.iloc[-1] and 35 < rsi.iloc[-1] < 68:
+        signal = "BUY"
+    elif ema20.iloc[-1] < ema50.iloc[-1] and macd.iloc[-1] < macd_sig.iloc[-1] and rsi.iloc[-1] > 32:
+        signal = "SELL"
+    else:
+        signal = "WAIT"
+    return {"symbol": symbol, "price": float(close.iloc[-1]), "rsi": float(rsi.iloc[-1]),
+            "ema20": float(ema20.iloc[-1]), "ema50": float(ema50.iloc[-1]), "signal": signal, "df": df}
+
+if "cash" not in st.session_state: st.session_state.cash = 1000.0
+if "positions" not in st.session_state: st.session_state.positions = []
+if "history" not in st.session_state: st.session_state.history = []
+if "exchange_id" not in st.session_state: st.session_state.exchange_id = "binance"
+if "connected_exchange" not in st.session_state: st.session_state.connected_exchange = None
+if "last_scan" not in st.session_state: st.session_state.last_scan = []
 
 with st.sidebar:
-    st.header("Settings")
-    symbol = st.selectbox("Market", list(KRAKEN_PAIRS))
-    interval = st.selectbox("Timeframe", list(INTERVALS), index=2)
-    limit = st.slider("Candles", 100, 500, 200, 50)
-    st.caption("Primary: Binance • Automatic backup: Kraken")
-    if st.button("Refresh market data", use_container_width=True):
-        st.cache_data.clear()
-        st.rerun()
-
-try:
-    with st.spinner("Loading live market data…"):
-        raw_df, data_source = load_klines(symbol, interval, limit)
-    df = indicators(raw_df)
-    if len(df) < 2:
-        st.error("Not enough market candles returned. Please refresh.")
-        st.stop()
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
-    change = (last["close"] / prev["close"] - 1) * 100
-    st.caption(f"Data source: {data_source} • Last candle: {last['time']} UTC")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Last price", f"${last.close:,.4f}", f"{change:.2f}%")
-    c2.metric("RSI (14)", f"{last['RSI']:.1f}")
-    c3.metric("EMA 20", f"${last['EMA20']:,.4f}")
-    c4.metric("EMA 50", f"${last['EMA50']:,.4f}")
-
-    trend_up = last["EMA20"] > last["EMA50"]
-    momentum_up = last["MACD"] > last["Signal"]
-    if last["RSI"] < 30 and trend_up and momentum_up:
-        signal = "Potential bullish setup"
-    elif last["RSI"] > 70 and (not trend_up) and (not momentum_up):
-        signal = "Potential bearish setup"
-    elif trend_up and momentum_up:
-        signal = "Bullish momentum (not a guarantee)"
-    elif (not trend_up) and (not momentum_up):
-        signal = "Bearish momentum (not a guarantee)"
-    else:
-        signal = "Mixed / wait for confirmation"
-    st.subheader("Rule-based market assessment")
-    st.info(signal)
-    st.caption("Educational indicator output only. It is not an AI prediction or a guarantee of profit.")
-
-    st.subheader("Price chart")
-    chart = df.set_index("time")[["close", "EMA20", "EMA50", "BB_upper", "BB_lower"]]
-    st.line_chart(chart)
-
-    st.subheader("Recent market data")
-    st.dataframe(df[["time", "open", "high", "low", "close", "volume", "RSI", "MACD"]].tail(20),
-                 use_container_width=True)
-
+    st.header("Exchange connection")
+    exchange_id = st.selectbox("Exchange", EXCHANGES, index=EXCHANGES.index(st.session_state.exchange_id))
+    st.session_state.exchange_id = exchange_id
+    api_key = st.text_input("API Key", type="password", help="Enter only your trading/read API key. Never enable withdrawals.")
+    api_secret = st.text_input("API Secret", type="password")
+    api_password = st.text_input("Passphrase (if required)", type="password")
+    if st.button("Connect / Test exchange", use_container_width=True):
+        try:
+            ex = make_exchange(exchange_id, api_key, api_secret, api_password)
+            markets = ex.load_markets()
+            ticker = ex.fetch_ticker("BTC/USDT")
+            st.session_state.connected_exchange = {"id": exchange_id, "key": api_key, "secret": api_secret, "password": api_password}
+            st.success(f"Connected. BTC/USDT: {ticker.get('last')}")
+        except Exception as e:
+            st.error(f"Connection failed: {str(e)[:250]}")
+    st.caption("Keys stay in this active app session; do not share screenshots containing credentials.")
     st.divider()
-    st.subheader("Paper trading calculator")
-    st.write("This section only calculates a hypothetical trade. It does not place orders.")
-    a, b, c = st.columns(3)
-    with a:
-        cash = st.number_input("Paper cash (USDT)", min_value=10.0, value=1000.0, step=50.0)
-    with b:
-        allocation = st.slider("Allocation (%)", 1, 50, 10)
-    with c:
-        stop = st.slider("Stop-loss (%)", 1, 20, 5)
-    amount = cash * allocation / 100
-    st.write(f"Hypothetical position size: **{amount:.2f} USDT**")
-    st.write(f"Estimated stop-loss amount: **{amount * stop / 100:.2f} USDT**")
-    st.caption("Fees, slippage, liquidity, taxes and execution differences are not included.")
-except Exception as e:
-    st.error("Live market data could not be loaded from either provider.")
-    with st.expander("Technical details"):
-        st.code(str(e))
-    st.info("Use the Refresh market data button to retry. No trade has been placed.")
+    mode = st.radio("Trading mode", ["Paper trading (safe)", "Live trading"], index=0)
+    live_ack = st.checkbox("I understand live orders use real money", value=False, disabled=(mode != "Live trading"))
+    st.warning("API key must have trading permission only. Disable withdrawals. Start with tiny size.")
 
-st.warning("Safety: This version has no exchange login, no API keys, and no live trading. Never commit exchange secrets to GitHub.")
+exchange = None
+if st.session_state.connected_exchange:
+    try:
+        c = st.session_state.connected_exchange
+        exchange = make_exchange(c["id"], c["key"], c["secret"], c["password"])
+    except Exception:
+        exchange = None
+
+tabs = st.tabs(["Overview & Scanner", "Trade", "Portfolio", "Trade history", "Risk & Help"])
+with tabs[0]:
+    st.subheader("Market scanner")
+    col1, col2 = st.columns([2,1])
+    with col1:
+        symbols_text = st.text_input("Markets (comma separated)", value=", ".join(DEFAULT_MARKETS))
+    with col2:
+        timeframe = st.selectbox("Timeframe", ["5m","15m","1h","4h","1d"], index=2)
+    scan_btn = st.button("Scan markets", type="primary")
+    if scan_btn:
+        try:
+            public_ex = exchange if exchange else make_exchange(exchange_id)
+            rows = []
+            with st.spinner("Scanning markets..."):
+                for sym in [s.strip() for s in symbols_text.split(",") if s.strip()][:20]:
+                    try:
+                        r = get_signal(public_ex, sym, timeframe)
+                        rows.append({k:r[k] for k in ["symbol","price","rsi","ema20","ema50","signal"]})
+                    except Exception as e:
+                        rows.append({"symbol":sym,"price":None,"rsi":None,"ema20":None,"ema50":None,"signal":f"Error: {str(e)[:70]}"})
+            st.session_state.last_scan = rows
+        except Exception as e:
+            st.error(str(e))
+    if st.session_state.last_scan:
+        st.dataframe(pd.DataFrame(st.session_state.last_scan), use_container_width=True, hide_index=True)
+        st.caption("Signals are simple technical rules, not guaranteed predictions. Scanner does not place orders.")
+    else:
+        st.info("Press Scan markets to fetch current prices and technical signals.")
+    st.subheader("Selected market chart")
+    chart_symbol = st.selectbox("Chart market", [s.strip() for s in symbols_text.split(",") if s.strip()] or DEFAULT_MARKETS)
+    if st.button("Load chart"):
+        try:
+            pub = exchange if exchange else make_exchange(exchange_id)
+            d = get_signal(pub, chart_symbol, timeframe)["df"]
+            d["EMA20"] = d["close"].ewm(span=20, adjust=False).mean()
+            d["EMA50"] = d["close"].ewm(span=50, adjust=False).mean()
+            d["time"] = pd.to_datetime(d["time"], unit="ms")
+            st.line_chart(d.set_index("time")[["close","EMA20","EMA50"]])
+        except Exception as e: st.error(f"Chart error: {e}")
+
+with tabs[1]:
+    st.subheader("Place an order")
+    st.write(f"Current mode: **{mode}**")
+    a,b,c = st.columns(3)
+    with a: symbol = st.text_input("Trading pair", "BTC/USDT", key="order_symbol").upper().replace("-", "/")
+    with b: side = st.selectbox("Side", ["buy","sell"])
+    with c: amount = st.number_input("Amount (base coin)", min_value=0.000001, value=0.001, format="%.6f")
+    stop_pct = st.number_input("Stop-loss % (paper monitoring)", min_value=0.0, max_value=50.0, value=2.0, step=0.5)
+    take_pct = st.number_input("Take-profit % (paper monitoring)", min_value=0.0, max_value=200.0, value=4.0, step=0.5)
+    if st.button("Get current price"):
+        try:
+            pub = exchange if exchange else make_exchange(exchange_id)
+            st.session_state.order_price = float(pub.fetch_ticker(symbol)["last"])
+        except Exception as e: st.error(str(e))
+    price = st.number_input("Order price (market estimate)", min_value=0.0, value=float(st.session_state.get("order_price", 0.0)), format="%.8f")
+    if st.button("BUY / SELL", type="primary"):
+        if price <= 0:
+            st.error("First get a valid current price.")
+        elif mode == "Paper trading (safe)":
+            cost = amount * price
+            if side == "buy":
+                if cost > st.session_state.cash: st.error("Not enough paper cash.")
+                else:
+                    st.session_state.cash -= cost
+                    st.session_state.positions.append({"time":datetime.now(timezone.utc).isoformat(),"symbol":symbol,"side":"buy","amount":amount,"entry":price,"stop":price*(1-stop_pct/100),"take":price*(1+take_pct/100)})
+                    st.session_state.history.append({"time":datetime.now(timezone.utc).isoformat(),"symbol":symbol,"side":"BUY","amount":amount,"price":price,"mode":"PAPER","result":"Filled"})
+                    st.success("Paper BUY filled.")
+            else:
+                matching = next((p for p in st.session_state.positions if p["symbol"]==symbol and p["side"]=="buy" and p["amount"]>=amount),None)
+                if not matching: st.error("No matching paper position to sell.")
+                else:
+                    pnl=(price-matching["entry"])*amount
+                    matching["amount"]-=amount
+                    st.session_state.cash += amount*price
+                    st.session_state.history.append({"time":datetime.now(timezone.utc).isoformat(),"symbol":symbol,"side":"SELL","amount":amount,"price":price,"mode":"PAPER","result":f"Realized P/L {pnl:.4f} USDT"})
+                    st.success(f"Paper SELL filled. Realized P/L: {pnl:.4f} USDT")
+                    if matching["amount"] < 1e-9: st.session_state.positions.remove(matching)
+        elif not (exchange and live_ack):
+            st.error("For live trading, connect the exchange and tick the live-money confirmation.")
+        else:
+            try:
+                if side == "buy":
+                    order = exchange.create_market_buy_order(symbol, amount)
+                else:
+                    order = exchange.create_market_sell_order(symbol, amount)
+                st.session_state.history.append({"time":datetime.now(timezone.utc).isoformat(),"symbol":symbol,"side":side.upper(),"amount":amount,"price":price,"mode":"LIVE","result":str(order.get("id","Order sent"))})
+                st.success(f"Live order submitted. Exchange order ID: {order.get('id','see exchange order history')}")
+            except Exception as e: st.error(f"Exchange rejected order: {e}")
+    st.caption("Live order button sends a market order. Software stop-loss/take-profit fields apply only to paper positions; use exchange-native protective orders for live trades.")
+
+with tabs[2]:
+    st.subheader("Portfolio")
+    st.metric("Paper cash (USDT)", f"{st.session_state.cash:,.2f}")
+    if st.session_state.positions:
+        st.dataframe(pd.DataFrame(st.session_state.positions), use_container_width=True)
+        if st.button("Refresh paper stop/take checks"):
+            try:
+                pub=exchange if exchange else make_exchange(exchange_id)
+                for p in list(st.session_state.positions):
+                    px=float(pub.fetch_ticker(p["symbol"])["last"])
+                    if px <= p["stop"] or px >= p["take"]:
+                        proceeds=p["amount"]*px
+                        pnl=(px-p["entry"])*p["amount"]
+                        st.session_state.cash += proceeds
+                        st.session_state.history.append({"time":datetime.now(timezone.utc).isoformat(),"symbol":p["symbol"],"side":"AUTO EXIT","amount":p["amount"],"price":px,"mode":"PAPER","result":f"Stop/target exit; P/L {pnl:.4f} USDT"})
+                        st.session_state.positions.remove(p)
+                        st.warning(f"{p['symbol']} paper position exited at {px}")
+            except Exception as e: st.error(str(e))
+    else: st.info("No open paper positions.")
+    if exchange and st.session_state.connected_exchange and st.session_state.connected_exchange["key"]:
+        if st.button("Load exchange balance"):
+            try:
+                bal=exchange.fetch_balance()
+                rows=[{"asset":k,"free":v.get("free"),"used":v.get("used"),"total":v.get("total")} for k,v in bal.items() if isinstance(v,dict) and (v.get("total") or 0)>0]
+                st.dataframe(pd.DataFrame(rows),use_container_width=True)
+            except Exception as e: st.error(f"Balance unavailable: {e}")
+
+with tabs[3]:
+    st.subheader("Order history")
+    if st.session_state.history:
+        st.dataframe(pd.DataFrame(st.session_state.history).iloc[::-1],use_container_width=True,hide_index=True)
+    else: st.info("No orders yet.")
+    if st.button("Reset paper account"):
+        st.session_state.cash=1000.0
+        st.session_state.positions=[]
+        st.session_state.history=[]
+        st.success("Paper account reset to 1,000 USDT.")
+
+with tabs[4]:
+    st.subheader("Risk controls and important limits")
+    st.markdown("""
+- Start in **Paper trading**. It uses live prices but simulated fills.
+- The scanner uses EMA20/EMA50, RSI and MACD rules; it is not an AI profit predictor.
+- Live orders require an exchange connection and a separate live-money confirmation.
+- This version does not run unattended in the background; the app must be open for you to interact with it.
+- Paper stop/target checks happen only when you press the check button. They are not exchange-side orders.
+- Never enable withdrawals on API keys. Use IP restrictions and the smallest possible trading permissions.
+- Test with tiny amounts. Market orders can slip, incur fees, and lose money.
+""")
+    st.warning("Live trading involves risk of loss. No bot can guarantee profit. I'm not a financial advisor.")
